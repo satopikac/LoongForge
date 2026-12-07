@@ -86,8 +86,14 @@ finished episodes are skipped on rerun.
 python -m pytest loongforge/embodied/agent/unit_tests
 ```
 
+## Optional program self-improvement
+
+`rsi.loop` improves RoboDojo Python task programs through development evaluation,
+acceptance/rollback and fading runtime model help. Persistent, evidence-backed
+experience is separately opt-in and default-off; see
+[configuration, boundaries and validation](rsi/EXPERIENCE.md).
+
 ## Not yet included
 
-Code direct drive (`run_program` in a sandbox), offline programs and the RSI
-loop, the Sys2 + Sys1 mode (`vla_act` via the eval `PolicyClient`), and parallel
-episode launch.
+Secure code-execution isolation, the Sys2 + Sys1 mode (`vla_act` via the eval
+`PolicyClient`), and parallel episode launch.

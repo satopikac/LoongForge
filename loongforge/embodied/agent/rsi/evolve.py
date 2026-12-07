@@ -307,6 +307,7 @@ def propose(
     help_mode: bool = False,
     max_help: int = 0,
     best_cap: Optional[int] = None,
+    experience_text: str = "",
     max_repairs: int = 2,
     max_llm_retries: int = 5,
     retry_wait_s: float = 60.0,
@@ -320,6 +321,8 @@ def propose(
         best_version, best_source, best_report, rejected or [], demos, max_asks,
         help_mode=help_mode, max_help=max_help, best_cap=best_cap,
     )  # fmt: skip
+    if experience_text:
+        text += experience_text
     content: List[Dict[str, Any]] = [text_part(text)]
     if with_images and demos and best_report is None:
         # what the scene of each recorded episode looked like, to read its coordinates against

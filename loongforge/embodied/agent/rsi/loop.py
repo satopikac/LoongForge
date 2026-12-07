@@ -68,6 +68,11 @@ class Loop:
         self.args = args
         self.out = Path(args.out).resolve()
         self.split = make_split(args.dev, args.holdout)
+        if getattr(args, "experience_dir", None) and any(
+            (self.out / name).exists()
+            for name in ("programs", "runs", "evolve", "best.py", "lineage.jsonl", "summary.json")
+        ):
+            raise SystemExit("error: experience runs need a fresh --out; old results must not validate new source")
         for name in ("programs", "runs", "evolve"):
             (self.out / name).mkdir(parents=True, exist_ok=True)
         preset = dict(MODEL_PRESETS.get(args.preset or "", {}))
@@ -86,9 +91,39 @@ class Loop:
         )
         self.tokens = {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}
         self.served: set = set()  # models that really answered (program writing and run-time help)
+        self.experience = None
+        self._experience_contract = None
+        self._experience_sources: Dict[int, str] = {}
+        self._experience_records: List[str] = []
+        self._agent_root = Path(__file__).resolve().parents[1]
+        if getattr(args, "experience_dir", None):
+            # Optional and import-light: the normal RSI path never opens a memory store.
+            from loongforge.embodied.agent.rsi.experience import ExperienceStore, contract_digest
+
+            self._experience_contract = contract_digest(self._agent_root)
+            context = {
+                "embodiment": "robodojo",
+                "suite": args.suite,
+                "task": args.task,
+                "depth": args.depth,
+                "env_seed": args.env_seed,
+                "episode_timeout": args.episode_timeout,
+                "model": model,
+                "help_mode": args.max_help != 0,
+                "max_asks": args.max_asks,
+                "deployment": getattr(args, "experience_context", "local-unversioned"),
+                "robodojo_root": os.environ.get("ROBODOJO_ROOT", ""),
+                "agent_contract_sha256": self._experience_contract,
+            }
+            self.experience = ExperienceStore(Path(args.experience_dir), context, self.split.dev, self.split.holdout)
+            (self.out / "experience_context.json").write_text(json.dumps(context, indent=2))
         self.demos = []
         if args.demos:
-            self.demos = select(load_demos(Path(args.demos), args.suite, args.task), args.max_demos)
+            demos = load_demos(Path(args.demos), args.suite, args.task)
+            if self.experience is not None:
+                # Demonstrations shown during selection must not expose holdout layouts either.
+                demos = [demo for demo in demos if demo.layout in self.split.dev]
+            self.demos = select(demos, args.max_demos)
             logger.info("recorded episodes used: %s", [d.headline() for d in self.demos] or "none found")
         # run-time model help that is taken away step by step: budget (model calls per episode) of each version
         self.help_mode = args.max_help != 0
@@ -134,6 +169,12 @@ class Loop:
 
         ``cap`` overrides the version's own model-call budget (0: no model at run time).
         """
+        if self.experience is not None:
+            from loongforge.embodied.agent.rsi.experience import source_digest
+
+            self._check_experience_contract()
+            frozen_source = self.program_path(version).read_text()
+            frozen_hash = source_digest(frozen_source)
         run_out = self.out / "runs" / (f"v{version:03d}" + (f"_{label}" if label else ""))
         cap = self.caps.get(version, 0) if cap is None else cap
         report = VersionReport(version, [])
@@ -145,6 +186,11 @@ class Loop:
             if not report.invalid_layouts:
                 break
             logger.warning("v%03d: layouts %s not judged (attempt %d)", version, report.invalid_layouts, attempt + 1)
+        if self.experience is not None:
+            self._check_experience_contract()
+            if source_digest(self.program_path(version).read_text()) != frozen_hash:
+                raise RuntimeError("program source changed during evaluation; evidence is invalid")
+            self._experience_sources[version] = frozen_source
         return report
 
     def _run_episodes(self, program: Path, layouts: List[int], run_out: Path, attempt: int, cap: int = 0) -> None:
@@ -203,11 +249,18 @@ class Loop:
         """
         llm = LLMClient(self.llm_config)
         best_source = self.program_path(best_version).read_text() if best_version else None
+        optional = {}
+        if self.experience is not None:
+            from loongforge.embodied.agent.rsi.experience import prompt_context
+
+            self._check_experience_contract()
+            entries = self.experience.retrieve(limit=self.args.experience_top_k, exclude_source=best_source)
+            optional["experience_text"] = prompt_context(entries)
         proposal = evolve.propose(
             llm, self.args.task, best_version, best_source, best_report, rejected,
             with_images=not self.args.no_images, depth=self.args.depth, max_asks=self.args.max_asks,
             demos=self.demos, help_mode=self.help_mode, max_help=self.caps.get(version, 0),
-            best_cap=self.caps.get(best_version) if best_version else None,
+            best_cap=self.caps.get(best_version) if best_version else None, **optional,
         )  # fmt: skip
         self.program_path(version).write_text(proposal.source)
         (self.out / "evolve" / f"v{version:03d}_prompt.txt").write_text(proposal.prompt_text)
@@ -222,6 +275,35 @@ class Loop:
     def record(self, entry: Dict[str, Any]) -> None:
         with open(self.out / "lineage.jsonl", "a") as handle:
             handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def _check_experience_contract(self) -> None:
+        from loongforge.embodied.agent.rsi.experience import contract_digest
+
+        if contract_digest(self._agent_root) != self._experience_contract:
+            raise RuntimeError("agent policy/evaluator contract changed during the experience run")
+
+    def _archive_experience(self, version: int, report: VersionReport, plan: str, decision: gate.Decision) -> None:
+        if self.experience is None:
+            return
+        self._check_experience_contract()
+        entry = self.experience.record(
+            self._experience_sources[version],
+            report,
+            plan=plan,
+            accepted=decision.accept,
+            reason=decision.reason,
+            help_cap=self.caps[version],
+        )
+        self._experience_records.append(entry["id"])
+
+    def _decide(self, best: Optional[VersionReport], candidate: VersionReport) -> gate.Decision:
+        if self.experience is not None:
+            from loongforge.embodied.agent.rsi.experience import report_problem
+
+            problem = report_problem(candidate, self.split.dev)
+            if problem:
+                return gate.Decision(False, f"incomplete/invalid development evidence: {problem}")
+        return gate.decide(best, candidate)
 
     # ---- driver ----
 
@@ -240,6 +322,20 @@ class Loop:
             plan = self.write_version(version, None, None, [])
         best_report = self.evaluate(version, self.split.dev)
         best_version = version
+        if self.experience is not None:
+            baseline = self._decide(None, best_report)
+            self._archive_experience(version, best_report, plan, baseline)
+            if not baseline.accept:
+                self.record(
+                    {
+                        "version": version,
+                        "round": 0,
+                        "accepted": False,
+                        "reason": baseline.reason,
+                        "dev": best_report.to_dict(),
+                    }
+                )
+                raise SystemExit(f"error: baseline cannot be promoted: {baseline.reason}")
         self._promote(best_version)
         self.record(
             {"version": version, "round": 0, "parent": None, "plan": plan, "accepted": True,
@@ -271,7 +367,8 @@ class Loop:
                 version -= 1
                 break
             report = self.evaluate(version, self.split.dev)
-            decision = gate.decide(best_report, report)
+            decision = self._decide(best_report, report)
+            self._archive_experience(version, report, plan, decision)
             self.record(
                 {"version": version, "round": round_index, "parent": best_version, "plan": plan,
                  "accepted": decision.accept, "reason": decision.reason, "help_cap": self.caps[version],
@@ -319,6 +416,13 @@ class Loop:
                 first = self.evaluate(1, self.split.holdout, label="holdout")
                 summary["first_holdout"] = first.to_dict()
                 logger.info("v001 on holdout layouts: %s", first.headline())
+        if self.experience is not None:
+            summary["experience"] = {
+                "directory": str(self.experience.directory),
+                "run_id": self.experience.run_id,
+                "records": self._experience_records,
+                "context": self.experience.context,
+            }
         summary["seconds"] = round(time.time() - started, 1)
         (self.out / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False))
         logger.info("done: best is v%03d (%s), %.0fs", best_version, best_report.headline(), summary["seconds"])
@@ -340,6 +444,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--holdout-first", action="store_true", help="also score version 1 on the holdout layouts, for comparison"
     )
     parser.add_argument("--out", required=True)
+    parser.add_argument(
+        "--experience-dir",
+        default=None,
+        help="opt in to persistent development-only experience; default: off (no memory IO)",
+    )
+    parser.add_argument("--experience-top-k", type=int, default=3, help="maximum archived programs shown per proposal")
+    parser.add_argument(
+        "--experience-context",
+        default="local-unversioned",
+        help="deployment/calibration label; change it after external simulator, robot or perception changes",
+    )
     parser.add_argument("--seed-program", default=None, help="start from this program instead of a model-written v1")
     parser.add_argument("--preset", choices=sorted(MODEL_PRESETS), default=None)
     parser.add_argument("--model", default=None)
