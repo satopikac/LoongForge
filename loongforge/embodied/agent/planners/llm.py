@@ -82,26 +82,29 @@ def to_openai(
     ]
     if max_image_messages > 0:
         bearing = bearing[-max_image_messages:]
-    if max_images > 0:
-        newest, total = [], 0
-        for i in reversed(bearing):
-            total += sum(p.get("type") == "image" for p in messages[i]["content"])
-            if total > max_images:
-                break
-            newest.append(i)
-        bearing = newest
     keep = set(bearing)
+    image_positions = [
+        (i, j)
+        for i in bearing
+        for j, part in enumerate(messages[i]["content"])
+        if part.get("type") == "image"
+    ]
+    if max_images > 0:
+        image_positions = image_positions[-max_images:]
+    keep_images = set(image_positions)
     out = []
     for index, message in enumerate(messages):
+        if "reasoning_content" in message and not message["reasoning_content"]:
+            message = {key: value for key, value in message.items() if key != "reasoning_content"}
         content = message.get("content")
         if not isinstance(content, list):
             out.append(message)
             continue
         parts = []
-        for part in content:
+        for part_index, part in enumerate(content):
             if part.get("type") != "image":
                 parts.append(part)
-            elif index in keep:
+            elif index in keep and (index, part_index) in keep_images:
                 parts.append({"type": "image_url", "image_url": {"url": _image_data_url(part["image"])}})
             else:
                 parts.append(text_part(OMITTED_IMAGE))
@@ -361,7 +364,7 @@ class LLMClient:
             extra_body["reasoning_effort"] = self.config.reasoning_effort
         if extra_body:
             request["extra_body"] = extra_body
-        if self.config.stream:
+        if self.config.stream or os.environ.get("LOONGFORGE_LLM_STREAM") == "1":
             return self._call_with_retry(self._stream_chat_completion, request)
         response = self._call_with_retry(self._client.chat.completions.create, request)
         self.usage.calls += 1
@@ -373,11 +376,11 @@ class LLMClient:
             {"id": call.id, "name": call.function.name, "arguments": call.function.arguments}
             for call in (message.tool_calls or [])
         ]
-        return {
-            "content": message.content or "",
-            "reasoning": getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None),
-            "tool_calls": calls,
-        }
+        reasoning = getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None)
+        reply = {"content": message.content or "", "reasoning": reasoning, "tool_calls": calls}
+        if reasoning:
+            reply["reasoning_content"] = reasoning
+        return reply
 
     def _stream_chat_completion(self, **request: Any) -> Dict[str, Any]:
         """One streamed chat completion, assembled into the same reply dict as the non-streamed path."""
@@ -409,11 +412,15 @@ class LLMClient:
         if usage is not None:
             self.usage.prompt_tokens += usage.prompt_tokens or 0
             self.usage.completion_tokens += usage.completion_tokens or 0
-        return {
+        reasoning_text = "".join(reasoning) or None
+        reply = {
             "content": "".join(content),
-            "reasoning": "".join(reasoning) or None,
+            "reasoning": reasoning_text,
             "tool_calls": [calls[index] for index in sorted(calls)],
         }
+        if reasoning_text:
+            reply["reasoning_content"] = reasoning_text
+        return reply
 
     def _chat_responses(
         self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None

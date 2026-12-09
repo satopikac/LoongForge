@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -13,7 +14,16 @@ import pytest
 from loongforge.embodied.agent.core.recorder import Recorder
 from loongforge.embodied.agent.core.types import EpisodeSpec
 from loongforge.embodied.agent.planners.json_block import JsonBlockPlanner
-from loongforge.embodied.agent.planners.llm import OMITTED_IMAGE, image_part, text_part, to_openai
+from loongforge.embodied.agent.planners.llm import (
+    OMITTED_IMAGE,
+    LLMClient,
+    LLMConfig,
+    Usage,
+    image_part,
+    text_part,
+    to_openai,
+    to_responses_input,
+)
 from loongforge.embodied.agent.planners.tool_call import ToolCallPlanner
 from loongforge.embodied.agent.toolsets.pose_delta import InvalidAction, PoseDeltaSession, parse_action
 from loongforge.embodied.agent.unit_tests.fakes import FakeEmbodiment, ScriptedLLM
@@ -85,7 +95,7 @@ def test_tool_call_planner_moves_and_succeeds(tmp_path) -> None:
         ]
     )
     robot = FakeEmbodiment()
-    result = ToolCallPlanner(llm).run(robot, SPEC, Recorder(tmp_path))
+    result = ToolCallPlanner(llm, max_turns=1).run(robot, SPEC, Recorder(tmp_path))
     assert (result.success, result.end_reason, result.llm_turns) == (True, "success", 2)
     tool_reply = json.loads(llm.sent[1][-1]["content"])
     assert np.allclose(tool_reply["points"][0]["xyz"], [0.1, 0.0, 0.0])
@@ -110,6 +120,13 @@ def test_tool_call_planner_finish_errors_and_frames(tmp_path) -> None:
     assert after_text["role"] == "user" and "Call a tool" in after_text["content"]
 
 
+def test_tool_call_planner_stops_at_motion_turn_limit(tmp_path) -> None:
+    move = {"tool_calls": [call("move_to", xyz=[0.3, 0.0, 0.3])]}
+    llm = ScriptedLLM([move] * 3)
+    result = ToolCallPlanner(llm, max_turns=2).run(FakeEmbodiment(), SPEC, Recorder(tmp_path))
+    assert (result.end_reason, result.llm_turns, result.steps) == ("max_turns", 2, 20)
+
+
 def test_image_window_keeps_only_recent_images() -> None:
     rgb = np.zeros((2, 2, 3), np.uint8)
     messages = [{"role": "user", "content": [text_part(str(i)), image_part(rgb)]} for i in range(3)]
@@ -118,3 +135,50 @@ def test_image_window_keeps_only_recent_images() -> None:
     assert kinds == [["text", "text"], ["text", "text"], ["text", "image_url"]]
     assert sent[0]["content"][1]["text"] == OMITTED_IMAGE
     assert sum(p["type"] == "image_url" for m in to_openai(messages) for p in m["content"]) == 3
+
+
+def test_chat_reasoning_replays_across_tool_turns(tmp_path) -> None:
+    reply_fields = [
+        {"reasoning_content": "first thought", "reasoning": "ignored alias"},
+        {"reasoning_content": "", "reasoning": "second thought"},
+        {},
+        {},
+    ]
+    requests = []
+
+    def create(**request):
+        turn = len(requests)
+        requests.append(request["messages"])
+        tool_call = SimpleNamespace(
+            id=f"call_{turn}",
+            function=SimpleNamespace(name="pixel_to_world", arguments='{"camera":"agentview","pixels":[[32,42]]}'),
+        )
+        message = SimpleNamespace(content=None, tool_calls=[tool_call], **reply_fields[turn])
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=None)
+
+    llm = LLMClient.__new__(LLMClient)
+    llm.config = LLMConfig(model="test-chat")
+    llm.usage = Usage()
+    llm._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    result = ToolCallPlanner(llm, max_turns=2).run(FakeEmbodiment(), SPEC, Recorder(tmp_path))
+
+    assert result.llm_turns == 4
+    history = [[m for m in request if m["role"] == "assistant"] for request in requests]
+    assert [[m.get("reasoning_content") for m in turn] for turn in history] == [
+        [],
+        ["first thought"],
+        ["first thought", "second thought"],
+        ["first thought", "second thought", None],
+    ]
+    assert "reasoning_content" not in history[3][-1]
+    transcript = [json.loads(line) for line in (tmp_path / "transcript.jsonl").read_text().splitlines()]
+    assistants = [m for m in transcript if m["role"] == "assistant"]
+    assert [m["reasoning_content"] for m in assistants[:2]] == ["first thought", "second thought"]
+    assert "reasoning_content" not in assistants[2]
+    assert all("reasoning_content" not in item for item in to_responses_input(requests[2])[1])
+
+
+@pytest.mark.parametrize("fields", [{}, {"reasoning_content": None}, {"reasoning_content": ""}])
+def test_chat_omits_empty_reasoning_content(fields) -> None:
+    message = {"role": "assistant", "content": "answer", **fields}
+    assert to_openai([message]) == [{"role": "assistant", "content": "answer"}]

@@ -72,8 +72,8 @@ manually edited memory cannot be established automatically.
 The local contract is fingerprinted before/after evaluation; source edits during
 evaluation abort the run. Optional-mode promotion also requires the exact dev
 layout set, unique results, no infrastructure-invalid episodes and finite scores.
-An invalid baseline is logged but not promoted. This tightens only the optional
-path, not the legacy intersection-based gate.
+An invalid baseline is logged without promotion. The shared promotion gate also
+requires complete evaluations on the same unique layouts when memory is disabled.
 
 ## What a status means
 

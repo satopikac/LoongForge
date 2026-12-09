@@ -161,8 +161,8 @@ def test_optional_gate_requires_complete_finite_unique_evidence(tmp_path):
     partial.episodes[0].success = True
     partial.episodes[0].score = 1.0
     partial.episodes[1].end_reason = "missing"
-    # Old intersection-only behavior remains available when the option is off.
-    assert gate.decide(report(wins=False), partial).accept
+    # Incomplete evaluations block promotion in both modes.
+    assert not gate.decide(report(wins=False), partial).accept
     assert not current._decide(report(wins=False), partial).accept
     assert not current._decide(None, report(layouts=(0,))).accept
     assert report_problem(report(layouts=(0, 0)), [0, 1])
@@ -253,8 +253,9 @@ def test_program_changed_during_evaluation_is_rejected(tmp_path, monkeypatch):
 def test_demos_are_filtered_before_selection_when_enabled(tmp_path, monkeypatch):
     dev = SimpleNamespace(layout=0, headline=lambda: "dev")
     holdout = SimpleNamespace(layout=5, headline=lambda: "holdout")
-    monkeypatch.setattr(loop, "load_demos", lambda *a: [holdout, dev])
-    monkeypatch.setattr(loop, "select", lambda demos, limit: demos[:limit])
+    adapter = loop.get_adapter("robodojo")
+    monkeypatch.setattr(adapter, "load_demos", lambda *a: [holdout, dev])
+    monkeypatch.setattr(adapter, "select_demos", lambda demos, limit: demos[:limit])
     enabled = loop.Loop(args(tmp_path, enabled=True, demos="fake", max_demos=1))
     assert enabled.demos == [dev]
     disabled = loop.Loop(args(tmp_path, demos="fake", max_demos=1))
