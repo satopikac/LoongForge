@@ -60,6 +60,30 @@ def report_problem(report: VersionReport, layouts: Iterable[int]) -> Optional[st
     return None
 
 
+def merge_exposure(*sources: Dict[str, List[int]]) -> Dict[str, List[int]]:
+    """Union task-specific layout provenance without aliasing stored entries."""
+    merged: Dict[str, set] = {}
+    for exposure in sources:
+        if not isinstance(exposure, dict):
+            raise ValueError("exposure must map task names to layout lists")
+        for task, layouts in exposure.items():
+            if (
+                not isinstance(task, str) or not task or not isinstance(layouts, list)
+                or any(type(layout) is not int for layout in layouts)
+            ):
+                raise ValueError("exposure must map task names to integer layout lists")
+            merged.setdefault(task, set()).update(layouts)
+    return {task: sorted(layouts) for task, layouts in merged.items()}
+
+
+def entry_exposure(entry: Dict[str, Any]) -> Dict[str, List[int]]:
+    """Read additive provenance, deriving the original schema's task exposure."""
+    if "exposure" in entry:
+        return merge_exposure(entry["exposure"])
+    task = entry["context"].get("task")
+    return merge_exposure({task: entry["exposed_layouts"]}) if task else {}
+
+
 class ExperienceStore:
     """Append-only JSON entries with bounded, same-contract retrieval.
 
@@ -79,7 +103,8 @@ class ExperienceStore:
         self.run_id = uuid.uuid4().hex
 
     def record(
-        self, source: str, report: VersionReport, *, plan: str, accepted: bool, reason: str, help_cap: int
+        self, source: str, report: VersionReport, *, plan: str, accepted: bool, reason: str, help_cap: int,
+        exposure: Optional[Dict[str, List[int]]] = None,
     ) -> Dict[str, Any]:
         """Record successes and failures, but never accept non-development evidence."""
         actual = [e.layout for e in report.episodes]
@@ -89,6 +114,10 @@ class ExperienceStore:
             raise ValueError("program exceeds the experience source-size limit")
         problem = report_problem(report, self.dev)
         confirmed = not problem and len(actual) >= 2 and report.successes == len(actual) and report.max_help == 0
+        task = self.context.get("task")
+        inherited = merge_exposure(
+            exposure if exposure is not None else {}, {task: actual} if task else {},
+        )
         entry: Dict[str, Any] = {
             "schema": SCHEMA,
             "id": uuid.uuid4().hex,
@@ -103,6 +132,7 @@ class ExperienceStore:
             "status": "invalid" if problem else ("dev_confirmed" if confirmed else "observed"),
             "help_cap": help_cap,
             "exposed_layouts": sorted(set(actual)),
+            "exposure": inherited,
             "report": report.to_dict(),
             "evidence": {str(e.layout): str(e.directory) if e.directory is not None else None for e in report.episodes},
             "feedback": [e.line() + (f" error={e.error[:500]}" if e.error else "") for e in report.episodes],
@@ -134,7 +164,9 @@ class ExperienceStore:
                 os.unlink(temporary)
         return entry
 
-    def retrieve(self, *, limit: int = 3, exclude_source: Optional[str] = None) -> List[Dict[str, Any]]:
+    def retrieve(
+        self, *, limit: int = 3, exclude_source: Optional[str] = None, reserved: Iterable[int] = (),
+    ) -> List[Dict[str, Any]]:
         """Prefer confirmed programs; retain rejected attempts as negative evidence.
 
         A previous development layout that is held out now quarantines the whole
@@ -143,6 +175,7 @@ class ExperienceStore:
         if limit <= 0:
             return []
         excluded = source_digest(exclude_source) if exclude_source is not None else None
+        reserved_layouts = set(self.holdout) | set(reserved)
         entries = []
         for path in sorted(self.directory.glob("*.json")):
             try:
@@ -150,6 +183,9 @@ class ExperienceStore:
                     continue
                 entry = json.loads(path.read_text(encoding="utf-8"))
                 if not self._usable(entry) or entry["source_sha256"] == excluded:
+                    continue
+                exposure = entry_exposure(entry)
+                if set(exposure.get(self.context.get("task"), [])) & reserved_layouts:
                     continue
                 entries.append(entry)
             except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
@@ -190,9 +226,13 @@ class ExperienceStore:
         exposed = entry["exposed_layouts"]
         if not isinstance(exposed, list) or not exposed or any(type(i) is not int for i in exposed):
             return False
-        # Requiring all prior exposure to remain dev preserves transitive provenance
-        # without guessing which retrieved snippet the model actually used.
+        # Preserve the original development-evidence restriction. Inherited
+        # exposure is checked against reserved layouts separately in retrieve().
         if len(exposed) != len(set(exposed)) or not set(exposed) <= set(self.dev) or set(exposed) & set(self.holdout):
+            return False
+        exposure = entry_exposure(entry)
+        task = self.context.get("task")
+        if task and not set(exposed) <= set(exposure.get(task, [])):
             return False
         report = entry["report"]
         if not isinstance(report, dict):

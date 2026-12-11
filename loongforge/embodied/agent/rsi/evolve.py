@@ -78,6 +78,8 @@ class Proposal:
     prompt_text: str
     reply_text: str
     usage: Dict[str, int] = field(default_factory=dict)
+    driver: Optional[str] = None
+    skill_ids: List[str] = field(default_factory=list)
 
 
 JUDGING = (
@@ -307,6 +309,8 @@ def propose(
     max_help: int = 0,
     best_cap: Optional[int] = None,
     experience_text: str = "",
+    skill_cards: Optional[List[Dict[str, Any]]] = None,
+    verify_skill: bool = False,
     adapter: Optional[TaskAdapter] = None,
     max_repairs: int = 2,
     max_llm_retries: int = 5,
@@ -326,6 +330,11 @@ def propose(
     )  # fmt: skip
     if experience_text:
         text += experience_text
+    if skill_cards:
+        from loongforge.embodied.agent.rsi.skills import compose, prompt_context
+
+        text += prompt_context(skill_cards, verification=verify_skill)
+        system += "\nThe available program helpers are supplied by the runner. Call them without redefining them."
     content: List[Dict[str, Any]] = [text_part(text)]
     if with_images and demos and best_report is None:
         # what the scene of each recorded episode looked like, to read its coordinates against
@@ -343,8 +352,14 @@ def propose(
         reply_text = _chat(llm, messages, max_llm_retries, retry_wait_s)
         try:
             plan, source = parse_reply(reply_text)
+            driver, skill_ids = None, []
+            if skill_cards:
+                driver = source
+                source, skill_ids = compose(driver, skill_cards)
+            if verify_skill and not skill_ids:
+                raise ValueError("the verification driver must call the proposed helper")
             problem = check_program(source)
-        except ValueError as exc:
+        except (ValueError, SyntaxError) as exc:
             problem = str(exc)
         if problem is None:
             return Proposal(
@@ -357,6 +372,8 @@ def propose(
                     "completion_tokens": llm.usage.completion_tokens,
                     "calls": llm.usage.calls,
                 },
+                driver=driver,
+                skill_ids=skill_ids,
             )
         logger.warning("model reply rejected: %s", problem)
         messages.append({"role": "assistant", "content": reply_text})

@@ -95,10 +95,48 @@ to `loongforge.embodied.agent.run`. The default `--vla-type` is `pi05`.
 
 ## Optional program self-improvement
 
-`rsi.loop` improves RoboDojo Python task programs through development evaluation,
-acceptance/rollback and fading runtime model help. Persistent, evidence-backed
-experience is separately opt-in and default-off; see
-[configuration, boundaries and validation](rsi/EXPERIENCE.md).
+`rsi.loop` evaluates RoboDojo task programs on development layouts, accepts
+improvements, and rolls back regressions. It can score the selected program on
+separate holdout layouts and reduce runtime model help across accepted versions.
+
+### Program experience and shared skills
+
+- `--experience-dir` saves complete task programs, development scores, and
+  acceptance or rollback decisions. A later run of the same task and compatible
+  configuration can use these records as examples when writing a new program.
+  See [program experience](rsi/EXPERIENCE.md).
+- `--skill-library` enables reuse of Python helpers across compatible tasks.
+  With `--skill-verify`, the model can extract a helper from a successful
+  development program. A separate driver tests it on five layouts outside the
+  development and holdout sets with zero runtime model calls. Publication
+  requires at least four task successes, a successful helper call on each
+  successful layout, and matching source snapshots.
+
+For example, use a configured RoboDojo environment, SAM3 service, and model
+endpoint to discover skills while solving `stack_blocks`:
+
+```bash
+python -m loongforge.embodied.agent.rsi.loop \
+  --task stack_blocks --dev 0-1 --skill-verify 2-6 --holdout 7-8 \
+  --env-seed 0 --depth --model gpt-6.2-sol --max-asks 0 \
+  --skill-library runs/shared_skills \
+  --experience-context robodojo-arx-rgbd-v1 --out runs/stack_blocks_discovery
+```
+
+To reuse skills, run a later task with the same `--skill-library` and compatible
+`--experience-context`, and choose a fresh `--out`. The loop matches the task
+name and recipe against skill names, triggers, and tags. It filters by execution
+compatibility and layout exposure before showing the model up to
+`--skill-top-k` cards. The runner bundles referenced helpers and records actual
+calls in each episode. Direct `run --mode program` can resolve a helper by name
+with the same library and `--skill-context`. The `hier` mode delegates to
+VLA policies through `vla_act`. Shared skill lookup is available in Program mode.
+
+A 20-run GPT 6.2 Sol RoboDojo batch produced 204 judged episodes with zero
+runtime model calls. One `general_pickup` helper passed four of five independent
+layouts and was published. A later `stack_blocks` run called it successfully on
+one holdout layout, where the overall stacking task failed.
+See [skill verification, storage, and reuse](rsi/SKILLS.md).
 
 ## Not yet included
 

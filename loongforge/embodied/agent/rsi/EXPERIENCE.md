@@ -87,11 +87,10 @@ requires complete evaluations on the same unique layouts when memory is disabled
 a real-robot safety certification or a held-out result. No stored status can
 promote a new candidate without a fresh evaluation.
 
-The initial feature stores **whole-task programs**, not composable sub-task
-skills. It does not automatically extract preconditions, learn recovery skills,
-run ASPIRE-style multi-candidate search, merge a shared Git skill library, train
-BC/RL weights or modify the agent's own source. Those need separate adapters and
-validation; do not interpret this feature as unrestricted recursive self-editing.
+This experience store retains whole-task programs. Composable sub-task helpers
+can be discovered, independently verified and published with the separate
+`--skill-library` and `--skill-verify` options documented in [SKILLS.md](SKILLS.md).
+Both stores can participate in the same RSI run.
 
 ## Safety
 

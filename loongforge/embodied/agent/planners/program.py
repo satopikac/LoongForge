@@ -10,6 +10,7 @@ sub-goals over to it (``api.assist``). Both draw on one budget of model calls pe
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import hashlib
 import io
@@ -81,6 +82,7 @@ class ProgramPlanner:
         ask_config: Optional[LLMConfig] = None,
         max_asks: int = 8,
         max_help: int = 0,
+        skill_library: Optional[Any] = None,
     ) -> None:
         self.program_path = Path(program_path)
         self.source = self.program_path.read_text(encoding="utf-8")
@@ -90,6 +92,7 @@ class ProgramPlanner:
         self.ask_config = ask_config
         self.max_asks = int(max_asks)
         self.max_help = int(max_help)  # > 0: api.assist is on and this is the budget of all model calls
+        self.skill_library = skill_library
 
     def run(self, embodiment: Embodiment, spec: EpisodeSpec, recorder: Recorder) -> EpisodeResult:
         """One episode."""
@@ -100,6 +103,7 @@ class ProgramPlanner:
             raise InfrastructureError("program mode currently supports bimanual embodiments only")
         use_depth = bool(getattr(embodiment, "depth_enabled", False))
         obs = embodiment.observe(depth=use_depth)
+        source, skill_ids, sha = self.source, [], self.sha
         toolset = BimanualPoseToolset(embodiment, obs, enable_depth=use_depth, task_name=str(spec.task))
         instruction = obs.detailed_instruction or obs.instruction
         initial_state = bimanual_pose_summary(obs)["state"]
@@ -129,8 +133,23 @@ class ProgramPlanner:
         end_reason, error = "finish", None
         try:
             with contextlib.redirect_stdout(captured):
-                namespace: Dict[str, Any] = {"__name__": "task_program"}
-                exec(compile(self.source, PROGRAM_FILE, "exec"), namespace)  # noqa: S102 - trusted local program
+                if self.skill_library is not None:
+                    from loongforge.embodied.agent.rsi.skills import compose
+
+                    names = {
+                        node.func.id for node in ast.walk(ast.parse(source))
+                        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                        and node.func.id.startswith("skill_")
+                    }
+                    cards = self.skill_library.retrieve(
+                        f"{spec.task} {instruction}", task=str(spec.task),
+                        reserved=[], limit=len(names), names=names,
+                    )
+                    source, skill_ids = compose(source, cards, strict=False)
+                    sha = hashlib.sha256(source.encode()).hexdigest()[:12]
+                    (recorder.dir / PROGRAM_FILE).write_text(source, encoding="utf-8")
+                namespace: Dict[str, Any] = {"__name__": "task_program", "api": api}
+                exec(compile(source, PROGRAM_FILE, "exec"), namespace)  # noqa: S102 - trusted local program
                 entry = namespace.get("run")
                 if not callable(entry):
                     raise TypeError("the program must define `def run(api)`")
@@ -191,7 +210,9 @@ class ProgramPlanner:
             extra={
                 "mode": self.mode,
                 "program": str(self.program_path),
-                "program_sha": self.sha,
+                "program_sha": sha,
+                **({"skill_calls": api.skill_calls} if api.skill_calls else {}),
+                **({"skills": skill_ids} if self.skill_library is not None else {}),
                 "api_calls": dict(api.calls),
                 "observation": "rgbd" if use_depth else "rgb",
                 "ask": asker.usage if asker else None,

@@ -56,7 +56,7 @@ from loongforge.embodied.agent.planners.llm import MODEL_PRESETS, LLMClient, LLM
 from loongforge.embodied.agent.rsi import evolve, gate
 from loongforge.embodied.agent.rsi.adapters import feedback_metadata, get_adapter
 from loongforge.embodied.agent.rsi.attribute import VersionReport, collect
-from loongforge.embodied.agent.rsi.split import format_layouts, make_split
+from loongforge.embodied.agent.rsi.split import format_layouts, make_split, parse_layouts
 
 logger = logging.getLogger("loongforge.embodied.agent.rsi")
 
@@ -69,11 +69,32 @@ class Loop:
         self.adapter = get_adapter(args.adapter)
         self.out = Path(args.out).resolve()
         self.split = make_split(args.dev, args.holdout)
-        if getattr(args, "experience_dir", None) and any(
-            (self.out / name).exists()
-            for name in ("programs", "runs", "evolve", "best.py", "lineage.jsonl", "summary.json")
+        self.skill_library = None
+        self.skill_cards: List[Dict[str, Any]] = []
+        self.skill_uses: Dict[str, List[str]] = {}
+        self.skill_tokens = {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}
+        self.skill_verify = parse_layouts(getattr(args, "skill_verify", ""))
+        skill_dir = getattr(args, "skill_library", None)
+        if self.skill_verify and (
+            not skill_dir or len(self.skill_verify) != 5
+            or set(self.skill_verify) & set(self.split.dev + self.split.holdout)
         ):
-            raise SystemExit("error: experience runs need a fresh --out; old results must not validate new source")
+            raise SystemExit("error: --skill-verify requires --skill-library and exactly five separate layouts")
+        if (getattr(args, "experience_dir", None) or skill_dir) and any(
+            (self.out / name).exists() for name in ("programs", "runs", "evolve", "best.py", "lineage.jsonl", "summary.json")
+        ):
+            raise SystemExit("error: experience and skill runs need a fresh --out; old results must not validate new source")
+        if skill_dir:
+            from loongforge.embodied.agent.rsi.skills import SkillLibrary, compatibility
+
+            if args.skill_top_k < 0:
+                raise SystemExit("error: --skill-top-k must be nonnegative")
+            context = compatibility(self.adapter, args.depth, args.experience_context)
+            self.skill_library = SkillLibrary(Path(skill_dir), context)
+            self.skill_cards = self.skill_library.retrieve(
+                f"{args.task}\n{self.adapter.recipe(args.task) or ''}", task=args.task,
+                reserved=self.split.holdout + self.skill_verify, limit=args.skill_top_k,
+            )
         for name in ("programs", "runs", "evolve"):
             (self.out / name).mkdir(parents=True, exist_ok=True)
         preset = dict(MODEL_PRESETS.get(args.preset or "", {}))
@@ -96,6 +117,7 @@ class Loop:
         self._experience_contract = None
         self._experience_sources: Dict[int, str] = {}
         self._experience_records: List[str] = []
+        self._exposure: Dict[str, List[int]] = {}
         self._agent_root = Path(__file__).resolve().parents[1]
         if getattr(args, "experience_dir", None):
             # Optional and import-light: the normal RSI path never opens a memory store.
@@ -121,7 +143,7 @@ class Loop:
         self.demos = []
         if args.demos:
             demos = self.adapter.load_demos(Path(args.demos), args.suite, args.task)
-            if self.experience is not None:
+            if self.experience is not None or self.skill_library is not None:
                 # Keep holdout layouts out of the program writer's demonstrations.
                 demos = [demo for demo in demos if demo.layout in self.split.dev]
             self.demos = self.adapter.select_demos(demos, args.max_demos)
@@ -194,7 +216,10 @@ class Loop:
             self._experience_sources[version] = frozen_source
         return report
 
-    def _run_episodes(self, program: Path, layouts: List[int], run_out: Path, attempt: int, cap: int = 0) -> None:
+    def _run_episodes(
+        self, program: Path, layouts: List[int], run_out: Path, attempt: int, cap: int = 0, *,
+        no_help: bool = False, device_id: Optional[int] = None,
+    ) -> None:
         run_out.mkdir(parents=True, exist_ok=True)
         execution = self.adapter.execution(self.args.task)
         command = [
@@ -202,13 +227,13 @@ class Loop:
             "--mode", "program", "--program", str(program),
             "--embodiment", execution.embodiment, "--suite", self.args.suite, "--tasks", self.args.task,
             "--episodes", format_layouts(layouts), "--env-seed", str(self.args.env_seed),
-            "--device-id", str(self.args.device_id),
+            "--device-id", str(self.args.device_id if device_id is None else device_id),
             "--program-timeout", str(self.args.episode_timeout), "--out", str(run_out),
             *execution.extra_args,
         ]  # fmt: skip
         if self.args.depth:
             command.append("--depth")
-        calls = cap if self.help_mode else self.args.max_asks
+        calls = 0 if no_help else (cap if self.help_mode else self.args.max_asks)
         if calls > 0:
             # the program's run-time model calls go to the same model, with their own reasoning effort
             style = (self.args.help_api_style if self.help_mode else None) or self.llm_config.api_style
@@ -229,8 +254,11 @@ class Loop:
         per_episode = self.args.episode_timeout + 60.0 + calls * 120.0 + (self.args.substitution_wait if calls else 0.0)
         limit = self.args.startup_timeout + len(layouts) * per_episode
         started = time.time()
+        env = os.environ.copy()
+        if calls == 0:
+            env.pop(self.args.api_key_env, None)
         with open(run_out / f"run{attempt}.log", "w") as log:
-            process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
             try:
                 code = process.wait(timeout=limit)
             except subprocess.TimeoutExpired:
@@ -254,11 +282,23 @@ class Loop:
         best_source = self.program_path(best_version).read_text() if best_version else None
         optional = {}
         if self.experience is not None:
-            from loongforge.embodied.agent.rsi.experience import prompt_context
+            from loongforge.embodied.agent.rsi.experience import entry_exposure, merge_exposure, prompt_context
 
             self._check_experience_contract()
-            entries = self.experience.retrieve(limit=self.args.experience_top_k, exclude_source=best_source)
+            entries = self.experience.retrieve(
+                limit=self.args.experience_top_k, exclude_source=best_source, reserved=self.skill_verify,
+            )
             optional["experience_text"] = prompt_context(entries)
+            self._exposure = merge_exposure(self._exposure, *(entry_exposure(entry) for entry in entries))
+        if self.skill_cards:
+            from loongforge.embodied.agent.rsi.experience import merge_exposure
+
+            self._exposure = merge_exposure(self._exposure, *(entry["exposure"] for entry in self.skill_cards))
+            optional["skill_cards"] = self.skill_cards
+            if best_version is not None:
+                driver = self.out / "evolve" / f"v{best_version:03d}_driver.py"
+                if driver.exists():
+                    best_source = driver.read_text()
         proposal = evolve.propose(
             llm, self.args.task, best_version, best_source, best_report, rejected,
             with_images=not self.args.no_images, depth=self.args.depth, max_asks=self.args.max_asks,
@@ -266,6 +306,9 @@ class Loop:
             best_cap=self.caps.get(best_version) if best_version else None, adapter=self.adapter, **optional,
         )  # fmt: skip
         self.program_path(version).write_text(proposal.source)
+        if proposal.driver is not None:
+            (self.out / "evolve" / f"v{version:03d}_driver.py").write_text(proposal.driver)
+            self.skill_uses[str(version)] = proposal.skill_ids
         (self.out / "evolve" / f"v{version:03d}_prompt.txt").write_text(proposal.prompt_text)
         (self.out / "evolve" / f"v{version:03d}_reply.txt").write_text(proposal.reply_text)
         for key in self.tokens:
@@ -296,11 +339,142 @@ class Loop:
             accepted=decision.accept,
             reason=decision.reason,
             help_cap=self.caps[version],
+            exposure=self._exposure,
         )
         self._experience_records.append(entry["id"])
 
+    def _discover_skill(self, version: int, report: VersionReport) -> dict:
+        from loongforge.embodied.agent.rsi import skills
+        from loongforge.embodied.agent.rsi.experience import report_problem, source_digest
+
+        args = self.args
+        if report_problem(report, self.split.dev) or not report.successes:
+            return {"status": "skipped", "reason": "no successful program with complete development evidence"}
+        source = self.program_path(version).read_text()
+        if any(ep.record.get("program_sha") != source_digest(source)[:12] for ep in report.valid):
+            return {"status": "skipped", "reason": "development program hash mismatch"}
+        directory = self.out / "skill_verification"
+        directory.mkdir()
+        llm = LLMClient(self.llm_config)
+        before = {key: getattr(llm.usage, key) for key in self.skill_tokens}
+        try:
+            card = skills.discover(llm, args.task, source, report, self.adapter.api_doc(
+                depth=args.depth, max_asks=0, max_help=0,
+            ))
+            if card is None:
+                return {"status": "skipped", "reason": "no portable subskill proposed"}
+            (directory / "proposal.json").write_text(json.dumps(card, ensure_ascii=False, indent=2))
+        except (evolve.EvolveError, evolve.LLMError, ValueError, TypeError, KeyError, SyntaxError, OSError) as exc:
+            logger.warning("skill proposal failed: %s", exc)
+            return {"status": "proposal_failed", "reason": str(exc)}
+        finally:
+            for key in self.skill_tokens:
+                self.skill_tokens[key] += getattr(llm.usage, key) - before[key]
+            if getattr(llm, "served_model", None):
+                self.served.add(llm.served_model)
+
+        attempts = []
+        verification = None
+        evidence = None
+        problem = None
+        for verifier_attempt in range(2):
+            evidence_dir = directory if verifier_attempt == 0 else directory / "attempt2"
+            evidence_dir.mkdir(exist_ok=True)
+            result = {"id": card["id"], "name": card["name"], "evidence_dir": str(evidence_dir)}
+            verifier = LLMClient(self.llm_config)
+            before = {key: getattr(verifier.usage, key) for key in self.skill_tokens}
+            try:
+                optional = {}
+                if verification is not None:
+                    # Keep the helper fixed and expose the rejected invocation
+                    # outcomes even when the whole task happened to succeed.
+                    optional = {
+                        "best_version": 1, "best_source": verification.driver, "best_report": evidence,
+                        "experience_text": "\n\n=== VERIFICATION FEEDBACK ===\n" + json.dumps({
+                            "reason": problem,
+                            "layouts": [{"layout": episode.layout,
+                                         "skill_calls": episode.record.get("skill_calls", []),
+                                         "stdout": episode.stdout[-4000:]}
+                                        for episode in evidence.episodes],
+                        }, ensure_ascii=False),
+                    }
+                verification = evolve.propose(
+                    verifier, args.task, adapter=self.adapter, depth=args.depth,
+                    with_images=verifier_attempt > 0 and not args.no_images,
+                    skill_cards=[card], verify_skill=True, max_llm_retries=1, retry_wait_s=0, **optional,
+                )
+                program = evidence_dir / "verify.py"
+                program.write_text(verification.source)
+                (evidence_dir / "prompt.txt").write_text(verification.prompt_text)
+                (evidence_dir / "reply.txt").write_text(verification.reply_text)
+            except (evolve.EvolveError, evolve.LLMError, ValueError, TypeError, KeyError, SyntaxError, OSError) as exc:
+                logger.warning("skill verifier attempt %d proposal failed: %s", verifier_attempt + 1, exc)
+                result.update(status="proposal_failed", reason=str(exc))
+            finally:
+                for key in self.skill_tokens:
+                    self.skill_tokens[key] += getattr(verifier.usage, key) - before[key]
+                if getattr(verifier, "served_model", None):
+                    self.served.add(verifier.served_model)
+
+            if "status" not in result:
+                try:
+                    for infra_attempt in range(2):
+                        if program.read_text() != verification.source:
+                            raise ValueError("verification source changed during evaluation")
+                        self._run_episodes(
+                            program, self.skill_verify, evidence_dir, infra_attempt, no_help=True,
+                            device_id=args.skill_verifier_device_id,
+                        )
+                        evidence = collect(evidence_dir, args.suite, args.task, self.skill_verify)
+                        if program.read_text() != verification.source:
+                            raise ValueError("verification source changed during evaluation")
+                        if not evidence.invalid_layouts:
+                            break
+                    assessment = skills.verification_assessment(
+                        evidence, self.skill_verify, verification.source, card["id"]
+                    )
+                    result["evidence"] = evidence.to_dict()
+                    result["assessment"] = assessment
+                    result["status"] = assessment["verdict"] if not evidence.invalid_layouts else "void"
+                    if assessment["reason"]:
+                        result["reason"] = assessment["reason"]
+                except (OSError, ValueError, TypeError, KeyError, SyntaxError) as exc:
+                    result.update(status="void", reason=str(exc))
+            attempts.append({"attempt": verifier_attempt + 1, **result})
+            (evidence_dir / "verification_report.json").write_text(json.dumps(result, indent=2, ensure_ascii=False))
+            retryable_void = result["status"] == "void" and evidence is not None and bool(evidence.invalid_layouts)
+            retryable_skill = (
+                result["status"] == "verified"
+                and result.get("assessment", {}).get("skill", {}).get("disposition") != "sound"
+            )
+            if result["status"] != "refuted" and not retryable_void and not retryable_skill:
+                break
+        result["attempts"] = attempts
+        if result["status"] != "verified":
+            return result
+        if result["assessment"]["skill"]["disposition"] != "sound":
+            result["publication"] = "skipped"
+            return result
+        logger.info("skill %s verification: %s", card["name"], evidence.headline())
+        exposure = {args.task: set(self.split.dev + self.skill_verify)}
+        for task, layouts in self._exposure.items():
+            exposure.setdefault(task, set()).update(layouts)
+        for entry in self.skill_cards:
+            for task, layouts in entry["exposure"].items():
+                exposure.setdefault(task, set()).update(layouts)
+        try:
+            self.skill_library.publish(
+                card, evidence, self.skill_verify, verification.source,
+                origin={"task": args.task, "suite": args.suite, "env_seed": args.env_seed, "version": version,
+                        "program_sha256": source_digest(source), "evidence_dir": str(evidence_dir)},
+                exposure={task: sorted(layouts) for task, layouts in exposure.items()},
+            )
+        except (OSError, ValueError, TypeError, KeyError, SyntaxError) as exc:
+            return {**result, "status": "void", "reason": f"skill publication failed: {exc}"}
+        return {**result, "status": "published"}
+
     def _decide(self, best: Optional[VersionReport], candidate: VersionReport) -> gate.Decision:
-        if self.experience is not None:
+        if self.experience is not None or self.skill_library is not None:
             from loongforge.embodied.agent.rsi.experience import report_problem
 
             problem = report_problem(candidate, self.split.dev)
@@ -325,7 +499,7 @@ class Loop:
             plan = self.write_version(version, None, None, [])
         best_report = self.evaluate(version, self.split.dev)
         best_version = version
-        if self.experience is not None:
+        if self.experience is not None or self.skill_library is not None:
             baseline = self._decide(None, best_report)
             self._archive_experience(version, best_report, plan, baseline)
             if not baseline.accept:
@@ -426,6 +600,19 @@ class Loop:
                 "records": self._experience_records,
                 "context": self.experience.context,
             }
+        if self.skill_library is not None:
+            summary["skills"] = {
+                "retrieved": [{"id": card["id"], "name": card["name"], "origin": card["origin"]} for card in self.skill_cards],
+                "bundled_by_version": self.skill_uses,
+            }
+            if self.skill_verify:
+                summary["skills"]["discovery"] = self._discover_skill(best_version, best_report)
+                summary["skills"]["llm"] = self.skill_tokens
+                (self.out / "skill_verification").mkdir(exist_ok=True)
+                (self.out / "skill_verification" / "verification_report.json").write_text(
+                    json.dumps(summary["skills"]["discovery"], indent=2, ensure_ascii=False)
+                )
+                summary["served_models"] = sorted(self.served)
         summary["seconds"] = round(time.time() - started, 1)
         (self.out / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False))
         logger.info("done: best is v%03d (%s), %.0fs", best_version, best_report.headline(), summary["seconds"])
@@ -448,6 +635,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--holdout-first", action="store_true", help="also score version 1 on the holdout layouts, for comparison"
     )
     parser.add_argument("--out", required=True)
+    parser.add_argument("--skill-library", help="shared directory of verified program helpers")
+    parser.add_argument("--skill-top-k", type=int, default=3, help="maximum related helpers per proposal, 0 disables retrieval")
+    parser.add_argument(
+        "--skill-verify", default="", help="exactly five independent layouts for ASPIRE-style skill verification"
+    )
+    parser.add_argument(
+        "--skill-verifier-device-id", type=int, default=None,
+        help="GPU/device for the independent verifier, separate from task evaluation when available",
+    )
     parser.add_argument(
         "--experience-dir",
         default=None,

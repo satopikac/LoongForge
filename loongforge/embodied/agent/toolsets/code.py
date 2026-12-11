@@ -284,6 +284,29 @@ class ProgramAPI:
         self.assist_moves = 0  # motions the model made during hand-overs
         self.assist_refused = 0
         self._segment_cache: Dict[Any, Any] = {}
+        self.skill_calls: List[Dict[str, Any]] = []
+
+    def track_skill(self, skill_id: str, function: Callable) -> Callable:
+        """Wrap a bundled helper and record its measured completion outcome."""
+        def invoke(api, *args, **kwargs):
+            call = {"id": skill_id, "outcome": "running"}
+            self.skill_calls.append(call)
+            try:
+                result = function(api, *args, **kwargs)
+            except ProgramStop as stop:
+                call["outcome"] = "success" if stop.reason == "success" else stop.reason
+                raise
+            except BaseException:
+                call["outcome"] = "error"
+                raise
+            completed = bool(result)
+            if isinstance(result, dict):
+                completed = completed and not result.get("error") and result.get("ok") is not False
+                completed = completed and result.get("outcome") not in {"refused", "failed", "error", "unavailable"}
+            call["outcome"] = "success" if completed else "failed"
+            return result
+
+        return invoke
 
     # ---- read-only ----
 

@@ -150,6 +150,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_vla_arguments(parser)
     parser.add_argument("--program", default=None, help="task program file (required by --mode program)")
     parser.add_argument("--program-timeout", type=float, default=600.0, help="wall-clock seconds per program episode")
+    parser.add_argument("--skill-library", help="program mode: shared verified helpers used by the program")
+    parser.add_argument("--skill-context", default="local-unversioned", help="shared skill deployment/calibration label")
     parser.add_argument(
         "--max-asks",
         type=int,
@@ -234,6 +236,17 @@ def main(argv=None) -> None:
             raise SystemExit("error: --mode program requires --program <file>")
         from loongforge.embodied.agent.planners.program import ProgramPlanner
 
+        library = None
+        if args.skill_library:
+            if args.embodiment != "robodojo":
+                parser.error("--skill-library requires RoboDojo program mode")
+            from loongforge.embodied.agent.rsi.skills import SkillLibrary, compatibility
+            from loongforge.embodied.agent.rsi.adapters import get_adapter
+
+            library = SkillLibrary(Path(args.skill_library), compatibility(
+                get_adapter("robodojo"), args.depth, args.skill_context,
+            ))
+
         ask_config = None
         if args.max_asks > 0 or args.max_help > 0:
             # the model the program calls at run time (questions and hand-overs), streamed
@@ -243,7 +256,7 @@ def main(argv=None) -> None:
             ask_config.max_retries = max(ask_config.max_retries, 12)
         program_planner = ProgramPlanner(
             args.program, timeout_s=args.program_timeout, ask_config=ask_config, max_asks=args.max_asks,
-            max_help=args.max_help,
+            max_help=args.max_help, skill_library=library,
         )  # fmt: skip
     llm_cfg = None if program_planner else resolve_llm_config(args)
     specs = resolve_specs(args)
